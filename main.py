@@ -157,10 +157,16 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
             ex.close_position_market(state["entry_qty"])
             time.sleep(2)
 
-            # Verificar que la posicion realmente cerro antes de registrar
-            if not config.DRY_RUN and ex.get_open_position() is not None:
-                print(f"  [WARN] TIME exit: posicion sigue abierta — reintentando en proximo chequeo")
-                return state
+            # Verificar que la posicion realmente cerro (Binance puede tardar en reflejarlo)
+            if not config.DRY_RUN:
+                for _wait in (3, 5, 10):
+                    if ex.get_open_position() is None:
+                        break
+                    print(f"  [WARN] TIME exit: posicion aun visible, esperando {_wait}s...")
+                    time.sleep(_wait)
+                else:
+                    print(f"  [WARN] TIME exit: posicion sigue abierta tras reintentos — reintentando H1")
+                    return state
 
             real_price = ex.get_last_trade_price() if not config.DRY_RUN else None
             exit_price = real_price or last_close
