@@ -65,11 +65,6 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
             print(f"  [DIARIO] Nuevo dia {today} — PnL reseteado.")
             st.save(state)
 
-    # ── Daily stop ────────────────────────────────────────────────────────────
-    if state["daily_pnl"] <= -config.DAILY_STOP_USD:
-        print(f"  [STOP] Daily stop alcanzado (${state['daily_pnl']:+.2f}). Sin operaciones hoy.")
-        return state
-
     # ── Obtener velas ─────────────────────────────────────────────────────────
     limit = max(config.DAILY_BARS + config.SAR_CONFIRM + 10, 60)
     try:
@@ -109,8 +104,7 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
                 ex.cancel_all_open_orders()   # limpiar SL huerfanos antes de cerrar
                 ex.close_position_market(state["entry_qty"])
                 time.sleep(2)
-                pos_check = ex.get_open_position()
-                exit_price = float(pos_check["markPrice"]) if pos_check else state["sl_price"]
+                exit_price = ex.get_last_trade_price() or state["sl_price"]
                 pnl = _compute_pnl(state, exit_price)
                 state["daily_pnl"] += pnl
                 state["capital"]   += pnl
@@ -131,7 +125,10 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
         pos = ex.get_open_position()
 
         if pos is None:
-            # SL fue tocado — intentar obtener precio real de ejecucion para PnL preciso
+            # SL fue tocado — limpiar ordenes huerfanas (el SL algo puede seguir
+            # vivo tras el cierre y disparar durante un trade futuro)
+            ex.cancel_all_open_orders()
+            # Intentar obtener precio real de ejecucion para PnL preciso
             real_price = ex.get_last_trade_price() if not config.DRY_RUN else None
             exit_price = real_price or state["sl_price"]
             pnl = _compute_pnl(state, exit_price)
@@ -233,8 +230,7 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
                 ex.cancel_all_open_orders()
                 ex.close_position_market(state["entry_qty"])
                 time.sleep(2)
-                pos_check = ex.get_open_position()
-                exit_price = float(pos_check["markPrice"]) if pos_check else state["sl_price"]
+                exit_price = ex.get_last_trade_price() or state["sl_price"]
                 pnl = _compute_pnl(state, exit_price)
                 state["daily_pnl"] += pnl
                 state["capital"]   += pnl
@@ -286,14 +282,16 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
         if pos is not None:
             qty = abs(float(pos["positionAmt"]))
             sl_order = ex.get_open_sl_order()
-            sl_price = float(sl_order["stopPrice"]) if sl_order else last_low
+            # stop_price_of/order_id_of manejan ordenes regulares Y algo
+            # (las algo tienen algoId/triggerPrice — ["orderId"] tira KeyError)
+            sl_price = ex.stop_price_of(sl_order) or last_low
             print(f"  [WARN] Posicion abierta en Binance sin estado local — adoptando "
                   f"(entry={pos['entryPrice']}  qty={qty}  sl={sl_price})")
             state["phase"]          = "open"
             state["entry_price"]    = float(pos["entryPrice"])
             state["entry_qty"]      = qty
             state["sl_price"]       = sl_price
-            state["sl_order_id"]    = str(sl_order["orderId"]) if sl_order else ""
+            state["sl_order_id"]    = ex.order_id_of(sl_order)
             state["bars_held"]      = 0
             st.save(state)
             return state
@@ -317,6 +315,19 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
 
     # ── IDLE: evaluar señal (solo en cierre de H1) ───────────────────────────
     if not new_h1:
+        return state
+
+    # Daily stop y capital agotado bloquean SOLO entradas nuevas. Antes este
+    # check estaba al inicio de iterate() y hacia return: si habia una posicion
+    # abierta al alcanzar el stop diario, quedaba sin gestion (ni SL-check ni
+    # time exit) el resto del dia.
+    if state["daily_pnl"] <= -config.DAILY_STOP_USD:
+        print(f"  [STOP] Daily stop alcanzado (${state['daily_pnl']:+.2f}). Sin entradas nuevas hoy.")
+        return state
+
+    if state["capital"] <= 0:
+        print(f"  [FATAL] Capital agotado (${state['capital']:,.2f}) — sin entradas nuevas. "
+              f"Revisar trades.csv y resetear estado.")
         return state
 
     sig = strategy.evaluate(df)

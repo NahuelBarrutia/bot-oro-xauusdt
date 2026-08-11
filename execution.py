@@ -149,6 +149,13 @@ def calc_qty(entry: float, sl: float, risk_usd: float, capital: float, leverage:
     se reduce el qty (y por lo tanto el riesgo real de esa trade) en vez
     de fallar la orden por -2019 Margin is insufficient.
     """
+    # Con capital o riesgo no positivo NO se opera. Sin este guard, round_qty
+    # eleva un qty negativo/cero al minimo del exchange (max(floored, min_qty))
+    # y el bot sigue colocando ordenes aun con la cuenta fundida.
+    if capital <= 0 or risk_usd <= 0:
+        print(f"  [SKIP] capital no positivo (${capital:,.2f}) — no se opera")
+        return 0.0
+
     sl_dist = abs(entry - sl)
     if sl_dist <= 0:
         return 0.0
@@ -163,10 +170,37 @@ def calc_qty(entry: float, sl: float, risk_usd: float, capital: float, leverage:
         print(f"  [WARN] qty recortado por margen: {qty_risk:.4f} -> {qty:.4f} "
               f"(riesgo real ${qty*sl_dist:.2f} en vez de ${risk_usd:.2f})")
 
+    # Si el qty deseado ni llega al minimo del exchange, saltear el trade en
+    # vez de redondearlo hacia ARRIBA (eso sobredimensionaria el riesgo).
+    if qty < min_qty():
+        print(f"  [SKIP] qty {qty:.4f} < minQty {min_qty()} — trade salteado")
+        return 0.0
+
     return round_qty(qty)
 
 
 # ── Ordenes ───────────────────────────────────────────────────────────────────
+
+def order_id_of(o: dict | None) -> str:
+    """
+    ID de una orden, sea regular (orderId) o del engine algo (algoId).
+    Binance testnet rutea algunos STOP_MARKET por el engine algo, cuyo dict
+    NO tiene la clave orderId — acceder ["orderId"] directo tira KeyError.
+    """
+    if not o:
+        return ""
+    return str(o.get("orderId") or o.get("algoId") or "")
+
+
+def stop_price_of(o: dict | None) -> float:
+    """stopPrice de una orden regular o algo (que puede usar triggerPrice)."""
+    if not o:
+        return 0.0
+    try:
+        return float(o.get("stopPrice") or o.get("triggerPrice") or o.get("price") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
 
 def set_leverage() -> None:
     if config.DRY_RUN:
@@ -219,7 +253,7 @@ def place_limit_buy(limit_price: float, qty: float) -> str | None:
     # Idempotencia previa: si ya existe una orden al mismo precio, reutilizarla
     existing = get_open_limit_buy(limit_price)
     if existing is not None:
-        order_id = str(existing["orderId"])
+        order_id = order_id_of(existing)
         print(f"  [ORDER] BUY STOP ya existe  stopPrice={lp}  id={order_id}  (reutilizado)")
         return order_id
 
@@ -231,14 +265,16 @@ def place_limit_buy(limit_price: float, qty: float) -> str | None:
             stopPrice = lp,
             quantity  = q,
         )
-        order_id = str(resp["orderId"])
+        order_id = order_id_of(resp)
+        if not order_id:
+            raise KeyError(f"orderId/algoId ausente en resp: {resp}")
         print(f"  [ORDER] STOP_MARKET BUY  qty={q}  stopPrice={lp}  id={order_id}")
         return order_id
     except (BinanceAPIException, KeyError) as e:
         print(f"  [WARN] place_limit_buy fallo: {e}")
         existing = get_open_limit_buy(limit_price)
         if existing is not None:
-            order_id = str(existing["orderId"])
+            order_id = order_id_of(existing)
             print(f"  [ORDER] BUY STOP recuperado tras fallo  id={order_id}")
             return order_id
         print(f"  [WARN] Sin orden abierta confirmada — no se coloco la orden")
@@ -294,7 +330,7 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
 
     existing = get_open_sl_order()
     if existing is not None:
-        sl_order_id = str(existing["orderId"])
+        sl_order_id = order_id_of(existing)
         print(f"  [SL] Ya existe un STOP_MARKET abierto  id={sl_order_id}  "
               f"(se reutiliza, no se duplica)")
         return sl_order_id
@@ -305,17 +341,25 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
 
     for attempt in range(1, retries + 1):
         try:
-            resp = client().futures_create_order(
-                symbol     = SYMBOL,
-                side       = "SELL",
-                type       = "STOP_MARKET",
-                stopPrice  = sp,
-                quantity   = q,
-                reduceOnly = "true",
+            # Intento 1 SIN reduceOnly: con reduceOnly el testnet rutea la orden
+            # por el engine algo, donde el stop puede no dispararse nunca (la
+            # posicion corre sin proteccion real). Sin reduceOnly queda como
+            # orden condicional regular que si ejecuta. Los exits cancelan
+            # todas las ordenes, asi que no hay riesgo de short huerfano.
+            # Si el intento sin reduceOnly falla, reintentar CON reduceOnly
+            # (mejor un SL en el engine algo que ninguno).
+            params = dict(
+                symbol    = SYMBOL,
+                side      = "SELL",
+                type      = "STOP_MARKET",
+                stopPrice = sp,
+                quantity  = q,
             )
-            # Binance testnet devuelve 'algoId' (engine condicional) en vez de 'orderId'
-            # cuando se usa reduceOnly en STOP_MARKET. Aceptamos ambos.
-            sl_order_id = str(resp.get("orderId") or resp.get("algoId") or "")
+            if attempt > 1:
+                params["reduceOnly"] = "true"
+
+            resp = client().futures_create_order(**params)
+            sl_order_id = order_id_of(resp)
             if not sl_order_id:
                 raise KeyError(f"orderId/algoId ausente en resp: {resp}")
 
@@ -334,7 +378,7 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
             if isinstance(e, BinanceAPIException) and e.code == -4130:
                 existing = get_open_sl_order()
                 if existing is not None:
-                    sl_order_id = str(existing["orderId"])
+                    sl_order_id = order_id_of(existing)
                     print(f"  [SL] SL existente recuperado via -4130  id={sl_order_id}")
                     return sl_order_id
                 # Si aun no lo encontramos, buscar cualquier orden SELL abierta
@@ -342,7 +386,7 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
                     all_orders = client().futures_get_open_orders(symbol=SYMBOL)
                     sell_order = next((o for o in all_orders if o.get("side") == "SELL"), None)
                     if sell_order is not None:
-                        sl_order_id = str(sell_order["orderId"])
+                        sl_order_id = order_id_of(sell_order)
                         print(f"  [SL] SL encontrado (busqueda amplia)  id={sl_order_id}  "
                               f"type={sell_order.get('type')}")
                         return sl_order_id
@@ -353,7 +397,7 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
             # Otros errores: la orden puede haberse creado pese al error.
             existing = get_open_sl_order()
             if existing is not None:
-                sl_order_id = str(existing["orderId"])
+                sl_order_id = order_id_of(existing)
                 print(f"  [SL] Recuperado tras fallo de respuesta  id={sl_order_id}")
                 return sl_order_id
             time.sleep(2)
@@ -376,7 +420,12 @@ def cancel_order(order_id: str) -> bool:
 
 
 def cancel_all_open_orders() -> None:
-    """Cancela todas las ordenes abiertas para SYMBOL. Usar antes de emergency close."""
+    """
+    Cancela todas las ordenes abiertas para SYMBOL: las regulares Y las del
+    engine algo. El cancel-all regular de Binance NO toca las ordenes algo;
+    un SL viejo que quede vivo ahi puede disparar durante un trade posterior
+    y cerrar la posicion a cualquier precio.
+    """
     if config.DRY_RUN:
         print(f"  [DRY] cancel_all_open_orders")
         return
@@ -385,6 +434,25 @@ def cancel_all_open_orders() -> None:
         print(f"  [ORDER] Cancel all open orders: {result}")
     except BinanceAPIException as e:
         print(f"  [WARN] cancel_all_open_orders: {e}")
+
+    # Ordenes del engine algo (best-effort: el endpoint puede variar en testnet)
+    try:
+        result = client()._request_futures_api("get", "algo/orders/open", signed=True)
+        for o in (result.get("orders") or []):
+            if o.get("symbol") != SYMBOL:
+                continue
+            algo_id = o.get("algoId")
+            if not algo_id:
+                continue
+            try:
+                client()._request_futures_api(
+                    "delete", "algo/order", signed=True, data={"algoId": algo_id}
+                )
+                print(f"  [ORDER] Algo order cancelada  algoId={algo_id}")
+            except Exception as e:
+                print(f"  [WARN] cancel algo order {algo_id}: {e}")
+    except Exception as e:
+        print(f"  [WARN] cancel_all algo orders: {e}")
 
 
 def get_order_status(order_id: str) -> str:
