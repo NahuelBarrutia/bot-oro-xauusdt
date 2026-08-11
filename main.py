@@ -285,6 +285,12 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
             # stop_price_of/order_id_of manejan ordenes regulares Y algo
             # (las algo tienen algoId/triggerPrice — ["orderId"] tira KeyError)
             sl_price = ex.stop_price_of(sl_order) or last_low
+            # Un SELL STOP >= entry es basura de un trade anterior (este bot
+            # nunca mueve el SL por encima del entry) — no adoptarlo como SL
+            entry_px = float(pos["entryPrice"])
+            if sl_price >= entry_px:
+                sl_price = min(last_low, entry_px - config.MIN_SL_DIST)
+                sl_order = None
             print(f"  [WARN] Posicion abierta en Binance sin estado local — adoptando "
                   f"(entry={pos['entryPrice']}  qty={qty}  sl={sl_price})")
             state["phase"]          = "open"

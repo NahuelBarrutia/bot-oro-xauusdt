@@ -41,8 +41,10 @@ def log_trade(
 ) -> None:
     _ensure_header()
 
+    # sl_dist <= 0 (SL adoptado por encima del entry) daria un R invertido:
+    # una perdida apareceria como R positivo. En ese caso R queda en 0.
     sl_dist    = entry - sl
-    r          = (exit_price - entry) / sl_dist if sl_dist != 0 else 0.0
+    r          = (exit_price - entry) / sl_dist if sl_dist > 0 else 0.0
 
     row = [
         datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -483,12 +483,28 @@ def get_filled_entry(order_id: str) -> float | None:
 
 
 def get_last_trade_price() -> float | None:
-    """Precio del fill mas reciente en SYMBOL. Usado para capturar slippage en SL/TIME exit."""
+    """
+    Precio del fill mas reciente en SYMBOL. Usado para capturar slippage en
+    SL/TIME exit.
+
+    OJO: Binance devuelve userTrades en orden ASCENDENTE — con limit=1 el
+    server trunca al fill mas VIEJO de la ventana (~7 dias), no al ultimo.
+    Ese bug registro salidas con precios de una semana atras ($300 abajo del
+    mercado) y fundio la contabilidad. Se piden 50 y se toma el de mayor
+    timestamp; si ese fill tiene mas de 10 minutos, no corresponde al cierre
+    que estamos registrando y se descarta (el caller usa su fallback).
+    """
     try:
-        trades = client().futures_account_trades(symbol=SYMBOL, limit=1)
-        if trades:
-            return float(trades[-1]["price"])
-        return None
+        trades = client().futures_account_trades(symbol=SYMBOL, limit=50)
+        if not trades:
+            return None
+        last   = max(trades, key=lambda t: int(t.get("time", 0)))
+        age_ms = int(time.time() * 1000) - int(last.get("time", 0))
+        if age_ms > 10 * 60 * 1000:
+            print(f"  [WARN] Ultimo fill tiene {age_ms/60000:.0f} min de antiguedad "
+                  f"— stale, se descarta")
+            return None
+        return float(last["price"])
     except BinanceAPIException as e:
         print(f"  [WARN] get_last_trade_price: {e}")
         return None
