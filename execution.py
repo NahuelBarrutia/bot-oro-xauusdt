@@ -142,7 +142,7 @@ def get_open_position() -> dict | None:
     fantasma con la posicion todavia abierta.
     """
     last_err: Exception | None = None
-    for attempt in range(1, 4):
+    for attempt, wait in ((1, 3), (2, 6), (3, 12), (4, 0)):
         try:
             for pos in client().futures_position_information(symbol=SYMBOL):
                 if float(pos["positionAmt"]) != 0:
@@ -150,9 +150,22 @@ def get_open_position() -> dict | None:
             return None
         except BinanceAPIException as e:
             last_err = e
-            if attempt < 3:
-                print(f"  [WARN] get_open_position intento {attempt}/3: {e} — reintentando")
-                time.sleep(3)
+            if wait:
+                print(f"  [WARN] get_open_position intento {attempt}/4: {e} — reintentando en {wait}s")
+                time.sleep(wait)
+
+    # Fallback: positionRisk viene timeouteando en testnet — probar por
+    # futures_account, que trae las posiciones no-cero por otro endpoint.
+    try:
+        acct = client().futures_account()
+        for pos in acct.get("positions", []):
+            if pos.get("symbol") == SYMBOL and float(pos.get("positionAmt", 0)) != 0:
+                print(f"  [WARN] Posicion obtenida via fallback futures_account")
+                return pos
+        return None
+    except BinanceAPIException as e:
+        print(f"  [WARN] fallback futures_account tambien fallo: {e}")
+
     raise last_err
 
 

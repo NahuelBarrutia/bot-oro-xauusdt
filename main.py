@@ -17,6 +17,7 @@ import argparse
 from datetime import datetime, timezone
 
 import pandas as pd
+from binance.exceptions import BinanceAPIException
 
 import config
 import state as st
@@ -460,6 +461,11 @@ def main() -> None:
             print("\nBot detenido.")
             logger.print_summary()
             break
+        except BinanceAPIException as e:
+            # Errores de API (ej. -1007 timeout del testnet): transitorios y ya
+            # reintentados en la capa de ejecucion — una linea, sin traceback.
+            print(f"\n[WARN] Iteracion abortada por error de API: {e}. "
+                  f"Se reintenta en el proximo chequeo.")
         except Exception as e:
             print(f"\n[ERROR] Iteracion fallida: {e}")
             import traceback
