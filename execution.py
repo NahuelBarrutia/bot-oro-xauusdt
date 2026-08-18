@@ -133,11 +133,27 @@ def get_usdt_balance() -> float:
 
 
 def get_open_position() -> dict | None:
-    """Retorna la posicion abierta en SYMBOL o None si no hay."""
-    for pos in client().futures_position_information(symbol=SYMBOL):
-        if float(pos["positionAmt"]) != 0:
-            return pos
-    return None
+    """
+    Retorna la posicion abierta en SYMBOL o None si no hay.
+
+    Reintenta timeouts transitorios (-1007 etc del testnet). Si todos los
+    intentos fallan, RE-LANZA la excepcion en vez de devolver None: un None
+    falso aca se interpreta como "el SL fue tocado" y registraria una salida
+    fantasma con la posicion todavia abierta.
+    """
+    last_err: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            for pos in client().futures_position_information(symbol=SYMBOL):
+                if float(pos["positionAmt"]) != 0:
+                    return pos
+            return None
+        except BinanceAPIException as e:
+            last_err = e
+            if attempt < 3:
+                print(f"  [WARN] get_open_position intento {attempt}/3: {e} — reintentando")
+                time.sleep(3)
+    raise last_err
 
 
 # ── Calcular qty ──────────────────────────────────────────────────────────────
