@@ -360,15 +360,25 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
         print(f"  [DRY] STOP_MARKET SL  stopPrice={_fmt_price(sl_price)}  -> id={fake_id}")
         return fake_id
 
-    existing = get_open_sl_order()
-    if existing is not None:
-        sl_order_id = order_id_of(existing)
-        print(f"  [SL] Ya existe un STOP_MARKET abierto  id={sl_order_id}  "
-              f"(se reutiliza, no se duplica)")
-        return sl_order_id
-
     sp = _fmt_price(sl_price)
     q  = _fmt_qty(qty)
+
+    # Un SELL STOP abierto solo se reutiliza si su trigger es el que queremos.
+    # Si no, es un huerfano de un trade viejo: hay que CANCELARLO, no adoptarlo.
+    # Los huerfanos reduceOnly acumulados bloquean el cierre de la posicion
+    # (Binance rechaza con -2022 cuando ordenes reduceOnly pendientes ya cubren
+    # todo el tamaño) y ademas pueden cerrar un trade futuro antes de tiempo.
+    existing = get_open_sl_order()
+    if existing is not None:
+        existing_stop = stop_price_of(existing)
+        existing_id   = order_id_of(existing)
+        if abs(existing_stop - float(sp)) <= price_tick():
+            print(f"  [SL] Ya existe un STOP_MARKET en {existing_stop:.2f}  id={existing_id}  "
+                  f"(se reutiliza, no se duplica)")
+            return existing_id
+        print(f"  [SL] STOP huerfano en {existing_stop:.2f} (queremos {sp}) — cancelando")
+        cancel_all_open_orders()
+        time.sleep(1)
     last_err: Exception | None = None
 
     for attempt in range(1, retries + 1):
@@ -463,25 +473,39 @@ def cancel_all_open_orders() -> None:
     except BinanceAPIException as e:
         print(f"  [WARN] cancel_all_open_orders: {e}")
 
-    # Ordenes del engine algo (best-effort: el endpoint puede variar en testnet)
-    try:
-        result = client()._request_futures_api("get", "algo/orders/open", signed=True, data={})
-        orders = result.get("orders") if isinstance(result, dict) else result
-        for o in (orders or []):
-            if o.get("symbol") != SYMBOL:
-                continue
-            algo_id = o.get("algoId")
-            if not algo_id:
-                continue
+    # Barrido de condicionales/algo que el cancel-all regular no toca. Se
+    # cancelan de a una y se re-consulta, porque no hay un unico endpoint
+    # confiable en testnet: se prueba cancel regular y luego delete algo.
+    for _ in range(6):
+        remaining = get_open_sl_order()
+        if remaining is None:
+            break
+        oid     = order_id_of(remaining)
+        stop_px = stop_price_of(remaining)
+        done    = False
+
+        try:
+            client().futures_cancel_order(symbol=SYMBOL, orderId=int(oid))
+            print(f"  [ORDER] Condicional cancelada  id={oid}  stop={stop_px:.2f}")
+            done = True
+        except (BinanceAPIException, ValueError) as e:
+            print(f"  [WARN] cancel condicional {oid} (via orderId): {e}")
+
+        if not done:
             try:
                 client()._request_futures_api(
-                    "delete", "algo/order", signed=True, data={"algoId": algo_id}
+                    "delete", "algo/order", signed=True, data={"algoId": oid}
                 )
-                print(f"  [ORDER] Algo order cancelada  algoId={algo_id}")
+                print(f"  [ORDER] Algo order cancelada  algoId={oid}  stop={stop_px:.2f}")
+                done = True
             except Exception as e:
-                print(f"  [WARN] cancel algo order {algo_id}: {e}")
-    except Exception as e:
-        print(f"  [WARN] cancel_all algo orders: {e}")
+                print(f"  [WARN] cancel algo order {oid}: {e}")
+
+        if not done:
+            print(f"  [ALERT] No se pudo cancelar la condicional id={oid} stop={stop_px:.2f}. "
+                  f"Cancelar a mano en Binance (pestaña Open Orders > Conditional).")
+            break
+        time.sleep(1)
 
 
 def get_order_status(order_id: str) -> str:
