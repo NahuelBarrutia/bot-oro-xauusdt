@@ -317,8 +317,11 @@ def _get_open_sl_algo_order() -> dict | None:
     devolviendo 'algoId' en vez de 'orderId'.
     """
     try:
-        result = client()._request_futures_api("get", "algo/orders/open", signed=True)
-        for o in (result.get("orders") or []):
+        # data={} es OBLIGATORIO: python-binance hace kwargs['data']['timestamp']
+        # al firmar, y sin la clave revienta con KeyError: 'data'.
+        result = client()._request_futures_api("get", "algo/orders/open", signed=True, data={})
+        orders = result.get("orders") if isinstance(result, dict) else result
+        for o in (orders or []):
             if (o.get("symbol") == SYMBOL
                     and o.get("side") == "SELL"
                     and o.get("orderType") in ("STOP_MARKET", "STOP")):
@@ -370,24 +373,20 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
 
     for attempt in range(1, retries + 1):
         try:
-            # Intento 1 SIN reduceOnly: con reduceOnly el testnet rutea la orden
-            # por el engine algo, donde el stop puede no dispararse nunca (la
-            # posicion corre sin proteccion real). Sin reduceOnly queda como
-            # orden condicional regular que si ejecuta. Los exits cancelan
-            # todas las ordenes, asi que no hay riesgo de short huerfano.
-            # Si el intento sin reduceOnly falla, reintentar CON reduceOnly
-            # (mejor un SL en el engine algo que ninguno).
-            params = dict(
-                symbol    = SYMBOL,
-                side      = "SELL",
-                type      = "STOP_MARKET",
-                stopPrice = sp,
-                quantity  = q,
+            # reduceOnly=true SIEMPRE. Sin el flag, un stop que se dispara
+            # cuando la posicion ya no existe ABRE UN SHORT huerfano: el bot
+            # lo adopta como si fuera su long, el cierre falla con -2022 y la
+            # posicion corre sin control (paso el 19/8: bars_held=42/9).
+            # El SL con reduceOnly dispara bien en testnet — confirmado por
+            # los SL limpios a -1.00R del 4, 12 y 13 de agosto.
+            resp = client().futures_create_order(
+                symbol     = SYMBOL,
+                side       = "SELL",
+                type       = "STOP_MARKET",
+                stopPrice  = sp,
+                quantity   = q,
+                reduceOnly = "true",
             )
-            if attempt > 1:
-                params["reduceOnly"] = "true"
-
-            resp = client().futures_create_order(**params)
             sl_order_id = order_id_of(resp)
             if not sl_order_id:
                 raise KeyError(f"orderId/algoId ausente en resp: {resp}")
@@ -466,8 +465,9 @@ def cancel_all_open_orders() -> None:
 
     # Ordenes del engine algo (best-effort: el endpoint puede variar en testnet)
     try:
-        result = client()._request_futures_api("get", "algo/orders/open", signed=True)
-        for o in (result.get("orders") or []):
+        result = client()._request_futures_api("get", "algo/orders/open", signed=True, data={})
+        orders = result.get("orders") if isinstance(result, dict) else result
+        for o in (orders or []):
             if o.get("symbol") != SYMBOL:
                 continue
             algo_id = o.get("algoId")
@@ -540,21 +540,58 @@ def get_last_trade_price() -> float | None:
 
 
 def close_position_market(qty: float) -> bool:
-    """Cierra la posicion con orden MARKET reduceOnly."""
-    q = _fmt_qty(qty)
+    """
+    Cierra la posicion abierta con MARKET reduceOnly.
+
+    Lee la posicion REAL para decidir lado y tamaño en vez de asumir un long
+    del tamaño que dice el estado local. Si el estado quedo desincronizado
+    (ej. un stop huerfano abrio un SHORT), un SELL fijo se rechaza con -2022
+    y la posicion queda viva para siempre.
+    """
     if config.DRY_RUN:
-        print(f"  [DRY] MARKET SELL (close)  qty={q}")
+        print(f"  [DRY] MARKET close  qty={_fmt_qty(qty)}")
         return True
+
+    try:
+        pos = get_open_position()
+    except BinanceAPIException as e:
+        print(f"  [WARN] close_position_market: no se pudo leer la posicion: {e}")
+        pos = None
+
+    if pos is None:
+        print(f"  [ORDER] No hay posicion abierta que cerrar")
+        return True
+
+    amt  = float(pos["positionAmt"])
+    side = "SELL" if amt > 0 else "BUY"
+    q    = _fmt_qty(abs(amt))
+
     try:
         resp = client().futures_create_order(
             symbol     = SYMBOL,
-            side       = "SELL",
+            side       = side,
             type       = "MARKET",
             quantity   = q,
             reduceOnly = "true",
         )
-        print(f"  [ORDER] Market CLOSE OK  qty={q}  id={resp['orderId']}")
+        print(f"  [ORDER] Market CLOSE OK  {side} qty={q}  id={order_id_of(resp)}")
         return True
     except BinanceAPIException as e:
-        print(f"  [WARN] close_position_market: {e}")
+        print(f"  [WARN] close_position_market ({side} {q}): {e}")
+        # -2022/-4164: reduceOnly rechazado. Reintentar sin el flag para poder
+        # salir igual (el lado ya lo tomamos de la posicion real, asi que
+        # cierra de verdad y no puede abrir nada al reves).
+        if e.code in (-2022, -4164):
+            try:
+                resp = client().futures_create_order(
+                    symbol   = SYMBOL,
+                    side     = side,
+                    type     = "MARKET",
+                    quantity = q,
+                )
+                print(f"  [ORDER] Market CLOSE OK (sin reduceOnly)  {side} qty={q}  "
+                      f"id={order_id_of(resp)}")
+                return True
+            except BinanceAPIException as e2:
+                print(f"  [WARN] close_position_market fallback: {e2}")
         return False

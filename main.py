@@ -125,6 +125,20 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
 
         pos = ex.get_open_position()
 
+        # Posicion SHORT: no es nuestra (esta estrategia solo va long). La abrio
+        # un stop huerfano al dispararse sin posicion. Liquidarla ya: si se la
+        # trata como el long propio, el cierre se rechaza con -2022 y corre sin
+        # control indefinidamente (paso el 19/8 con bars_held=42/9).
+        if pos is not None and float(pos["positionAmt"]) < 0:
+            print(f"  [EMERGENCY] Posicion SHORT detectada (amt={pos['positionAmt']}) — "
+                  f"no pertenece a la estrategia, liquidando y reseteando")
+            ex.cancel_all_open_orders()
+            ex.close_position_market(0.0)   # lee lado y tamaño reales
+            time.sleep(3)
+            state = st.reset_to_idle(state)
+            st.save(state)
+            return state
+
         if pos is None:
             # SL fue tocado — limpiar ordenes huerfanas (el SL algo puede seguir
             # vivo tras el cierre y disparar durante un trade futuro)
@@ -164,6 +178,11 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
                     time.sleep(_wait)
                 else:
                     print(f"  [WARN] TIME exit: posicion sigue abierta tras reintentos — reintentando H1")
+                    if state["bars_held"] >= config.HOLD_BARS + 6:
+                        print(f"  [ALERT] El cierre viene fallando hace "
+                              f"{state['bars_held'] - config.HOLD_BARS} barras "
+                              f"(bars_held={state['bars_held']}). Revisar la posicion "
+                              f"a mano en Binance — puede estar desincronizada.")
                     return state
 
             real_price = ex.get_last_trade_price() if not config.DRY_RUN else None
@@ -280,6 +299,15 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
     # o un timeout -1007 en place_limit_buy dejo una orden abierta sin state.
     if not config.DRY_RUN:
         pos = ex.get_open_position()
+        if pos is not None and float(pos["positionAmt"]) < 0:
+            # Short huerfano encontrado estando idle: liquidarlo, no adoptarlo
+            print(f"  [EMERGENCY] Posicion SHORT en estado idle (amt={pos['positionAmt']}) — "
+                  f"liquidando")
+            ex.cancel_all_open_orders()
+            ex.close_position_market(0.0)
+            time.sleep(3)
+            return state
+
         if pos is not None:
             qty = abs(float(pos["positionAmt"]))
             sl_order = ex.get_open_sl_order()
