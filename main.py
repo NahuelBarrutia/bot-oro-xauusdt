@@ -462,7 +462,8 @@ def main() -> None:
         logger.print_summary()
         return
 
-    print(f"\nEntrando al loop (poll cada {config.POLL_INTERVAL}s). Ctrl+C para detener.\n")
+    print(f"\nEntrando al loop (poll cada {config.POLL_INTERVAL}s, "
+          f"{config.POLL_INTERVAL_PENDING}s con orden pendiente). Ctrl+C para detener.\n")
     # Inicializar con la H1 actual para que el primer poll no cuente como vela nueva
     try:
         _init = ex.get_h1_candles(limit=2)
@@ -499,8 +500,12 @@ def main() -> None:
             import traceback
             traceback.print_exc()
 
-        print(f"\n  Proximo chequeo en {config.POLL_INTERVAL}s...")
-        time.sleep(config.POLL_INTERVAL)
+        # Poll adaptativo: con una orden esperando fill se chequea mas seguido,
+        # porque entre el fill y la colocacion del SL la posicion corre sin stop.
+        wait = (config.POLL_INTERVAL_PENDING if state["phase"] == "pending"
+                else config.POLL_INTERVAL)
+        print(f"\n  Proximo chequeo en {wait}s...")
+        time.sleep(wait)
 
 
 if __name__ == "__main__":

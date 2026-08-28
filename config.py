@@ -74,6 +74,12 @@ MIN_SL_DIST  = 5.0
 # Intervalo del fast poll (segundos). Cada 5 min chequea fills/posicion;
 # la logica de señal y bars_held solo se ejecuta cuando hay nueva vela H1.
 POLL_INTERVAL = 300
+# Intervalo mientras hay una orden de entrada esperando fill. La entrada es un
+# STOP_MARKET que dispara sola en el exchange, pero el SL recien se coloca
+# cuando el bot detecta el fill: en esa ventana la posicion corre SIN stop.
+# Con 300s, el 28/8 el precio cayo 54 puntos post-fill, el SL fue rechazado
+# por -2021 y el cierre de emergencia costo -3.45R en vez de -1R.
+POLL_INTERVAL_PENDING = 60
 
 # ── Comision Binance Futures maker (limit order) ───────────────────────────────
 
