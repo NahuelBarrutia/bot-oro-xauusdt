@@ -245,21 +245,45 @@ def set_leverage() -> None:
             print(f"  [WARN] set_leverage: {e}")
 
 
+def _normalizar(o: dict, algo: bool) -> dict:
+    """Unifica ordenes regulares y algo (algoId / triggerPrice / quantity)."""
+    return {
+        "orderId":   str(o.get("algoId") if algo else o.get("orderId")),
+        "side":      o.get("side"),
+        "type":      o.get("orderType") if algo else o.get("type"),
+        "stopPrice": float((o.get("triggerPrice") if algo else o.get("stopPrice"))
+                           or o.get("price") or 0),
+        "origQty":   float((o.get("quantity") if algo else o.get("origQty")) or 0),
+        "algo":      algo,
+    }
+
+
+def get_open_orders_all() -> list[dict]:
+    """
+    Ordenes abiertas del simbolo: regulares + condicionales (engine algo).
+    Todo STOP_MARKET vive en el engine algo, que openOrders NO lista.
+    Si la consulta falla LANZA: una lista vacia falsa haria duplicar ordenes.
+    """
+    regulares = client().futures_get_open_orders(symbol=SYMBOL)
+    algo      = client().futures_get_open_orders(symbol=SYMBOL, conditional=True)
+    return ([_normalizar(o, False) for o in regulares]
+            + [_normalizar(o, True) for o in algo])
+
+
+def get_open_entry_orders() -> list[dict]:
+    """Ordenes BUY de entrada pendientes."""
+    return [o for o in get_open_orders_all()
+            if o["side"] == "BUY" and o["type"] in ("STOP_MARKET", "LIMIT")]
+
+
 def get_open_limit_buy(price: float | None = None) -> dict | None:
     """
     Busca una orden BUY pendiente (STOP_MARKET o LIMIT) para SYMBOL.
-    Si se pasa price, filtra por stopPrice/price exacto (tolerancia 0.01).
+    Si se pasa price, filtra por stopPrice exacto (tolerancia 0.01).
     """
-    try:
-        orders = client().futures_get_open_orders(symbol=SYMBOL)
-    except BinanceAPIException as e:
-        print(f"  [WARN] get_open_limit_buy: {e}")
-        return None
-    for o in orders:
-        if o.get("side") == "BUY" and o.get("type") in ("STOP_MARKET", "LIMIT"):
-            entry_price = float(o.get("stopPrice") or o.get("price") or 0)
-            if price is None or abs(entry_price - price) < 0.01:
-                return o
+    for o in get_open_entry_orders():
+        if price is None or abs(o["stopPrice"] - price) < 0.01:
+            return o
     return None
 
 
@@ -310,41 +334,16 @@ def place_limit_buy(limit_price: float, qty: float) -> str | None:
         return None
 
 
-def _get_open_sl_algo_order() -> dict | None:
-    """
-    Busca SL en el engine de ordenes algo de Binance.
-    Binance testnet rutea STOP_MARKET con reduceOnly por este engine,
-    devolviendo 'algoId' en vez de 'orderId'.
-    """
-    try:
-        # data={} es OBLIGATORIO: python-binance hace kwargs['data']['timestamp']
-        # al firmar, y sin la clave revienta con KeyError: 'data'.
-        result = client()._request_futures_api("get", "algo/orders/open", signed=True, data={})
-        orders = result.get("orders") if isinstance(result, dict) else result
-        for o in (orders or []):
-            if (o.get("symbol") == SYMBOL
-                    and o.get("side") == "SELL"
-                    and o.get("orderType") in ("STOP_MARKET", "STOP")):
-                return o
-    except Exception as e:
-        print(f"  [WARN] _get_open_sl_algo_order: {e}")
-    return None
-
-
 def get_open_sl_order() -> dict | None:
-    """
-    Busca SELL STOP activo para SYMBOL.
-    Chequea primero ordenes regulares; si no encuentra, busca en ordenes algo
-    (Binance testnet rutea STOP_MARKET con reduceOnly por ese engine).
-    """
+    """Busca el SELL STOP activo para SYMBOL (regular o algo)."""
     try:
-        orders = client().futures_get_open_orders(symbol=SYMBOL)
-        for o in orders:
-            if o.get("side") == "SELL" and o.get("type") in ("STOP_MARKET", "STOP"):
+        for o in get_open_orders_all():
+            if o["side"] == "SELL" and o["type"] in ("STOP_MARKET", "STOP"):
                 return o
     except BinanceAPIException as e:
+        # Devolver None hace que el caller intente colocar el SL igual
         print(f"  [WARN] get_open_sl_order: {e}")
-    return _get_open_sl_algo_order()
+    return None
 
 
 def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
@@ -421,8 +420,8 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
                     return sl_order_id
                 # Si aun no lo encontramos, buscar cualquier orden SELL abierta
                 try:
-                    all_orders = client().futures_get_open_orders(symbol=SYMBOL)
-                    sell_order = next((o for o in all_orders if o.get("side") == "SELL"), None)
+                    all_orders = get_open_orders_all()
+                    sell_order = next((o for o in all_orders if o["side"] == "SELL"), None)
                     if sell_order is not None:
                         sl_order_id = order_id_of(sell_order)
                         print(f"  [SL] SL encontrado (busqueda amplia)  id={sl_order_id}  "
@@ -444,94 +443,95 @@ def place_sl_order(sl_price: float, qty: float, retries: int = 2) -> str | None:
     return None
 
 
-def cancel_order(order_id: str) -> bool:
+def cancel_order(order: dict | str) -> bool:
+    """Cancela una orden. Un string se interpreta como algoId (todo STOP lo es)."""
     if config.DRY_RUN:
-        print(f"  [DRY] cancel_order {order_id}")
+        print(f"  [DRY] cancel_order {order}")
+        return True
+    algo = order["algo"] if isinstance(order, dict) else True
+    oid  = order["orderId"] if isinstance(order, dict) else order
+    try:
+        if algo:
+            client().futures_cancel_algo_order(algoId=int(oid))
+        else:
+            client().futures_cancel_order(symbol=SYMBOL, orderId=int(oid))
+        print(f"  [ORDER] Cancel OK  id={oid}")
+        return True
+    except (BinanceAPIException, ValueError) as e:
+        print(f"  [WARN] cancel_order {oid}: {e}")
+        return False
+
+
+def cancel_entry_orders() -> bool:
+    """
+    Cancela TODAS las BUY de entrada pendientes y verifica contra el exchange.
+    True solo si se confirmo que no queda ninguna.
+    """
+    if config.DRY_RUN:
+        print(f"  [DRY] cancel_entry_orders")
         return True
     try:
-        client().futures_cancel_order(symbol=SYMBOL, orderId=int(order_id))
-        print(f"  [ORDER] Cancel OK  id={order_id}")
-        return True
+        for o in get_open_entry_orders():
+            print(f"  [ORDER] Cancelando entrada pendiente  id={o['orderId']}  "
+                  f"stop={o['stopPrice']:.2f}  qty={o['origQty']}")
+            cancel_order(o)
+        quedan = get_open_entry_orders()
     except BinanceAPIException as e:
-        print(f"  [WARN] cancel_order: {e}")
+        print(f"  [WARN] cancel_entry_orders: {e}")
         return False
+    if quedan:
+        print(f"  [ALERT] Quedan {len(quedan)} ordenes de entrada sin cancelar")
+    return not quedan
 
 
 def cancel_all_open_orders() -> None:
     """
-    Cancela todas las ordenes abiertas para SYMBOL: las regulares Y las del
-    engine algo. El cancel-all regular de Binance NO toca las ordenes algo;
-    un SL viejo que quede vivo ahi puede disparar durante un trade posterior
-    y cerrar la posicion a cualquier precio.
+    Cancela todas las ordenes del simbolo: regulares Y del engine algo
+    (son dos endpoints distintos).
     """
     if config.DRY_RUN:
         print(f"  [DRY] cancel_all_open_orders")
         return
-    try:
-        result = client().futures_cancel_all_open_orders(symbol=SYMBOL)
-        print(f"  [ORDER] Cancel all open orders: {result}")
-    except BinanceAPIException as e:
-        print(f"  [WARN] cancel_all_open_orders: {e}")
-
-    # Barrido de condicionales/algo que el cancel-all regular no toca. Se
-    # cancelan de a una y se re-consulta, porque no hay un unico endpoint
-    # confiable en testnet: se prueba cancel regular y luego delete algo.
-    for _ in range(6):
-        remaining = get_open_sl_order()
-        if remaining is None:
-            break
-        oid     = order_id_of(remaining)
-        stop_px = stop_price_of(remaining)
-        done    = False
-
+    for nombre, extra in (("regulares", {}), ("condicionales", {"conditional": True})):
         try:
-            client().futures_cancel_order(symbol=SYMBOL, orderId=int(oid))
-            print(f"  [ORDER] Condicional cancelada  id={oid}  stop={stop_px:.2f}")
-            done = True
-        except (BinanceAPIException, ValueError) as e:
-            print(f"  [WARN] cancel condicional {oid} (via orderId): {e}")
-
-        if not done:
-            try:
-                client()._request_futures_api(
-                    "delete", "algo/order", signed=True, data={"algoId": oid}
-                )
-                print(f"  [ORDER] Algo order cancelada  algoId={oid}  stop={stop_px:.2f}")
-                done = True
-            except Exception as e:
-                print(f"  [WARN] cancel algo order {oid}: {e}")
-
-        if not done:
-            print(f"  [ALERT] No se pudo cancelar la condicional id={oid} stop={stop_px:.2f}. "
-                  f"Cancelar a mano en Binance (pestaña Open Orders > Conditional).")
-            break
-        time.sleep(1)
+            result = client().futures_cancel_all_open_orders(symbol=SYMBOL, **extra)
+            print(f"  [ORDER] Cancel all {nombre}: {result}")
+        except BinanceAPIException as e:
+            print(f"  [WARN] cancel_all_open_orders ({nombre}): {e}")
 
 
 def get_order_status(order_id: str) -> str:
     """
-    Retorna status: "FILLED" | "CANCELED" | "NEW" | "PARTIALLY_FILLED" | "EXPIRED" | "UNKNOWN"
+    Estado de una orden condicional (algo).
+    Retorna "NEW" | "TRIGGERING" | "FILLED" | "CANCELED" | "REJECTED" |
+    "EXPIRED" | "UNKNOWN".
     """
     if config.DRY_RUN:
         return "NEW"
     try:
-        resp = client().futures_get_order(symbol=SYMBOL, orderId=int(order_id))
-        return resp["status"]
-    except BinanceAPIException as e:
+        resp = client().futures_get_algo_order(algoId=int(order_id))
+    except (BinanceAPIException, ValueError) as e:
         print(f"  [WARN] get_order_status: {e}")
         return "UNKNOWN"
+    status = resp.get("algoStatus", "UNKNOWN")
+    if status == "FINISHED":
+        return "FILLED" if float(resp.get("actualQty") or 0) > 0 else "EXPIRED"
+    if status in ("TRIGGERING", "TRIGGERED"):
+        return "TRIGGERING"
+    if status == "REJECTED":
+        print(f"  [WARN] Orden rechazada por Binance: {resp.get('rejectReason')}")
+    return status
 
 
 def get_filled_entry(order_id: str) -> float | None:
-    """Retorna precio promedio de ejecucion si la orden fue llenada."""
-    if config.DRY_RUN:
+    """Precio promedio de ejecucion de una orden condicional ya disparada."""
+    if config.DRY_RUN or not order_id:
         return None
     try:
-        resp = client().futures_get_order(symbol=SYMBOL, orderId=int(order_id))
-        if resp["status"] == "FILLED":
-            return float(resp["avgPrice"])
-        return None
-    except BinanceAPIException:
+        resp  = client().futures_get_algo_order(algoId=int(order_id))
+        price = float(resp.get("actualPrice") or 0)
+        return price if price > 0 else None
+    except (BinanceAPIException, ValueError):
         return None
 
 

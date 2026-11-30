@@ -144,7 +144,10 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
             # vivo tras el cierre y disparar durante un trade futuro)
             ex.cancel_all_open_orders()
             # Intentar obtener precio real de ejecucion para PnL preciso
-            real_price = ex.get_last_trade_price() if not config.DRY_RUN else None
+            real_price = None
+            if not config.DRY_RUN:
+                real_price = (ex.get_filled_entry(state["sl_order_id"])
+                              or ex.get_last_trade_price())
             exit_price = real_price or state["sl_price"]
             pnl = _compute_pnl(state, exit_price)
             state["daily_pnl"] += pnl
@@ -202,7 +205,9 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
             )
             state = st.reset_to_idle(state)
             st.save(state)
+            return state
 
+        st.save(state)   # persistir bars_held
         return state
 
     # ── PENDING: verificar fill o expiracion ──────────────────────────────────
@@ -216,9 +221,14 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
         status = ex.get_order_status(order_id)
         print(f"  [PENDING] Status Binance: {status}")
 
-        if status == "FILLED":
-            filled_entry = ex.get_filled_entry(order_id) or state["pending_price"]
+        # La posicion del exchange manda: es la prueba de que hubo fill
+        pos = None if config.DRY_RUN else ex.get_open_position()
+
+        if pos is not None and float(pos["positionAmt"]) > 0:
+            filled_entry = ((ex.get_filled_entry(order_id) if status == "FILLED" else None)
+                            or float(pos["entryPrice"]))
             state["entry_price"]    = filled_entry
+            state["entry_qty"]      = abs(float(pos["positionAmt"]))
             state["bars_held"]      = 0
             state["entry_bar_time"] = candles[-1]["time"]
             state["phase"]          = "open"
@@ -268,31 +278,29 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
                 st.save(state)
                 return state
 
-        elif new_h1 and (state["pending_bars"] >= config.PENDING_BARS or status in ("CANCELED", "REJECTED", "EXPIRED")):
-            ex.cancel_order(order_id)
-            print(f"  [EXPIRE] Orden expirada tras {state['pending_bars']} barras.")
+            # SL ya colocado: eliminar cualquier otra entrada que siga viva
+            # (incluido el resto de un fill parcial)
+            ex.cancel_entry_orders()
 
-            # Chequear fill parcial: si hay posicion abierta, adoptarla en vez de resetear
-            if not config.DRY_RUN:
-                pos = ex.get_open_position()
-                if pos is not None:
-                    qty = abs(float(pos["positionAmt"]))
-                    print(f"  [WARN] Fill parcial al expirar — adoptando posicion "
-                          f"(qty={qty}  entry={pos['entryPrice']})")
-                    state["phase"]       = "open"
-                    state["entry_price"] = float(pos["entryPrice"])
-                    state["entry_qty"]   = qty
-                    state["bars_held"]   = 0
-                    state["sl_order_id"] = ""
-                    st.save(state)
-                    sl_order_id = ex.place_sl_order(state["sl_price"], qty)
-                    state["sl_order_id"] = sl_order_id or ""
-                    st.save(state)
-                    return state
-
+        elif (status in ("CANCELED", "REJECTED", "EXPIRED")
+              or (new_h1 and state["pending_bars"] >= config.PENDING_BARS)):
+            # Resetear SOLO con la cancelacion confirmada: una orden viva sin
+            # seguimiento puede disparar despues y dejar una posicion sin SL
+            if not ex.cancel_entry_orders():
+                print(f"  [WARN] No se confirmo la cancelacion — se mantiene pending")
+                st.save(state)
+                return state
+            # El fill pudo ocurrir mientras se cancelaba: lo toma el proximo chequeo
+            # (un SHORT no es nuestro: se resetea y lo liquida el chequeo de idle)
+            late = None if config.DRY_RUN else ex.get_open_position()
+            if late is not None and float(late["positionAmt"]) > 0:
+                st.save(state)
+                return state
+            print(f"  [EXPIRE] Orden descartada (status={status}, "
+                  f"barras={state['pending_bars']})")
             state = st.reset_to_idle(state)
-            st.save(state)
 
+        st.save(state)   # persistir pending_bars
         return state
 
     # ── IDLE: chequeo defensivo — el estado local pudo perderse en un redeploy
@@ -329,24 +337,19 @@ def iterate(state: dict, new_h1: bool = True) -> dict:
             state["sl_order_id"]    = ex.order_id_of(sl_order)
             state["bars_held"]      = 0
             st.save(state)
+            # Sin SL vivo: colocarlo ya, no en el proximo chequeo
+            if not state["sl_order_id"]:
+                state["sl_order_id"] = ex.place_sl_order(sl_price, qty) or ""
+                st.save(state)
+            ex.cancel_entry_orders()
             return state
 
-        limit_order = ex.get_open_limit_buy()
-        if limit_order is not None:
-            order_price = float(limit_order.get("stopPrice") or limit_order.get("price") or 0)
-            order_qty   = float(limit_order["origQty"])
-            order_id    = str(limit_order["orderId"])
-            print(f"  [WARN] Orden LIMIT BUY abierta sin estado local — adoptando "
-                  f"(price={order_price:.2f}  qty={order_qty}  id={order_id})")
-            state["phase"]            = "pending"
-            state["pending_price"]    = order_price
-            state["pending_order_id"] = order_id
-            state["pending_bars"]     = 0
-            state["sl_price"]         = last_low
-            state["entry_qty"]        = order_qty
-            state["sl_order_id"]      = ""
-            st.save(state)
-            return state
+        # En idle no deberia existir ninguna entrada pendiente. Las huerfanas se
+        # cancelan (no se adoptan: su tamaño se calculo para otro SL)
+        if ex.get_open_entry_orders():
+            print(f"  [WARN] Ordenes de entrada huerfanas — cancelando")
+            if not ex.cancel_entry_orders():
+                return state
 
     # ── IDLE: evaluar señal (solo en cierre de H1) ───────────────────────────
     if not new_h1:
@@ -502,7 +505,8 @@ def main() -> None:
 
         # Poll adaptativo: con una orden esperando fill se chequea mas seguido,
         # porque entre el fill y la colocacion del SL la posicion corre sin stop.
-        wait = (config.POLL_INTERVAL_PENDING if state["phase"] == "pending"
+        sin_sl = state["phase"] == "open" and not state["sl_order_id"]
+        wait = (config.POLL_INTERVAL_PENDING if state["phase"] == "pending" or sin_sl
                 else config.POLL_INTERVAL)
         print(f"\n  Proximo chequeo en {wait}s...")
         time.sleep(wait)
